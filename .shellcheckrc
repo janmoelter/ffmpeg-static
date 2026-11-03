@@ -1,0 +1,8 @@
+# shellcheck configuration: run as `shellcheck build.sh scripts/*.sh lib/*.sh recipes/*.sh recipes/tools/*.sh config/*.conf`
+external-sources=true
+shell=bash
+# Config files and recipes define variables (paths, FFMPEG_FLAGS, `depends`, ...)
+# that are consumed by the scripts that source them.
+disable=SC2034
+# `cd` inside subshells/functions that run under `set -e`: a failing cd aborts.
+disable=SC2164
