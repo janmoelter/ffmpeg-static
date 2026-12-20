@@ -456,7 +456,7 @@ and the frameworks, which are part of the OS and linked dynamically.
 |---|---|---|
 | zlib | own configure | `--static`; in-tree build (zlib's configure doesn't support out-of-tree builds) |
 | expat | CMake | tools, examples, tests and docs off |
-| libxml2 | meson | iconv from glibc (macOS: system libiconv); zlib/ICU/readline/Python/modules/HTTP off |
+| libxml2 | meson | iconv from glibc (macOS: system libiconv, found with `prefer_static` off for this package); zlib/ICU/readline/Python/modules/HTTP off |
 | freetype | meson | zlib from the prefix; harfbuzz/png/bzip2/brotli off (see the cycle above) |
 | fribidi | meson | library only |
 | harfbuzz | meson | core + FreeType; GLib/ICU/Cairo/subset/raster/vector/gpu off |
