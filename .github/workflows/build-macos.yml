@@ -1,0 +1,144 @@
+# Builds FFmpeg for macOS (Apple silicon) with ./build.sh: every library and the
+# build tools from pinned sources, no Homebrew. See README, "GitHub Actions".
+#
+# * Every run uploads dist/ as a tarball artifact.
+# * Pushing a tag "v*" additionally publishes the tarball as a GitHub release.
+name: macOS build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Pin the Xcode (compiler and SDK) instead of following the image's default.
+  # The compiler and SDK versions are part of every build key, so changing this
+  # rebuilds everything.
+  XCODE_VERSION: "26.6"
+  CACHE_PREFIX: build-macos26-arm64-xcode26.6
+
+jobs:
+  build:
+    name: FFmpeg (macOS arm64)
+    runs-on: macos-26
+    timeout-minutes: 180
+    outputs:
+      package: ${{ steps.package.outputs.name }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Select Xcode
+        run: |
+          echo "DEVELOPER_DIR=/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer" >>"$GITHUB_ENV"
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          echo "SDK $(xcrun --sdk macosx --show-sdk-version): $(xcrun --sdk macosx --show-sdk-path)"
+          clang --version | head -n1
+          echo "cmake: $(command -v cmake), $(cmake --version | head -n1)"
+          echo "python3: $(command -v python3), $(python3 --version)"
+          sysctl -n hw.ncpu
+
+      # Source archives, keyed on the registry. Only the downloads of changed
+      # packages are fetched again.
+      - name: Restore downloads
+        uses: actions/cache@v6
+        with:
+          path: work/downloads
+          key: downloads-${{ hashFiles('config/packages.conf') }}
+          restore-keys: downloads-
+
+      # Built tools, libraries, dist/ and their build stamps from the most recent run.
+      # build.sh decides from the stamps what is still up to date and rebuilds the
+      # rest, so a stale cache is harmless. Saved even when the build fails, so a
+      # rerun resumes where it stopped.
+      - name: Restore build cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            work/bootstrap
+            work/tools
+            work/prefix
+            work/state
+            dist
+          key: ${{ env.CACHE_PREFIX }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ env.CACHE_PREFIX }}-
+
+      - name: Build and verify
+        run: ./build.sh
+
+      - name: Save build cache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            work/bootstrap
+            work/tools
+            work/prefix
+            work/state
+            dist
+          key: ${{ env.CACHE_PREFIX }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Package
+        id: package
+        run: |
+          version=$(awk '$1 == "pkg" && $2 == "ffmpeg" { print $3 }' config/packages.conf)
+          name=ffmpeg-$version-macos-arm64
+          mkdir -p package
+          cp -R dist "package/$name"
+          tar --no-mac-metadata -C package -czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" >"$name.tar.gz.sha256"
+          cat "$name.tar.gz.sha256"
+          echo "name=$name" >>"$GITHUB_OUTPUT"
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            ${{ steps.package.outputs.name }}.tar.gz
+            ${{ steps.package.outputs.name }}.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Upload build logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            work/logs/
+            work/ffmpeg/build/ffbuild/config.log
+          if-no-files-found: ignore
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.package }}
+          path: release
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes

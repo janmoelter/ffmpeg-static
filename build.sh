@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Reproducible, fully static FFmpeg build. See README.md.
+# Reproducible FFmpeg build with statically linked libraries (fully static on
+# Linux). See README.md.
 set -Eeuo pipefail
 shopt -s nullglob
 
 ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$ROOT_DIR/lib/bash-guard.sh" # may re-execute this script under the pinned bash
 
 source "$ROOT_DIR/lib/common.sh"
+source "$ROOT_DIR/lib/platform.sh"
 source "$ROOT_DIR/lib/packages.sh"
 source "$ROOT_DIR/lib/env.sh"
 trap on_error ERR
@@ -15,9 +18,10 @@ usage() {
 Usage: ./build.sh [options] [command] [package...]
 
 Commands:
-  all                 build all libraries and FFmpeg, then verify (default)
+  all                 build tools, libraries and FFmpeg, then verify (default)
   build <pkg>...      build the given packages (and their dependencies)
-  fetch [pkg]...      download and verify sources (all packages if none given)
+  fetch [pkg]...      download and verify sources (all packages used on this
+                      platform if none given)
   verify              check the binaries in dist/ (static linkage, flags, features)
   list                show packages, versions and build status
   clean               remove src/, build/, stage/ and logs/ (keeps downloads,
@@ -38,7 +42,21 @@ declare -A _VISITING=() _DONE=()
 FORCE_PKGS=()
 
 install_prefix_for() {
-    if [[ $1 == ffmpeg ]]; then echo "$DIST_DIR"; else echo "$PREFIX"; fi
+    if [[ $1 == ffmpeg ]]; then echo "$DIST_DIR"
+    elif [[ ${PKG_KIND[$1]} == tool ]]; then echo "$TOOLS_DIR"
+    else echo "$PREFIX"
+    fi
+}
+
+# Are all files of the last install still there? (dist/ or a prefix may have
+# been deleted, or restored only partially from a CI cache.)
+install_intact() {
+    local manifest=$STATE_DIR/$1.manifest prefix f
+    prefix=$(install_prefix_for "$1")
+    [[ -f $manifest ]] || return 1
+    while IFS= read -r f; do
+        [[ -e $prefix/$f || -L $prefix/$f ]] || return 1
+    done <"$manifest"
 }
 
 # Remove the files a previous build of this package installed, so that an
@@ -63,7 +81,7 @@ merge_stage() {
         [[ -z $shared ]] || die "$name: shared libraries were built (static only expected):
 $shared"
     fi
-    (cd "$staged" && find . \( -type f -o -type l \) -printf '%P\n' | sort) >"$STATE_DIR/$name.manifest"
+    (cd "$staged" && find . \( -type f -o -type l \) | sed 's|^\./||' | LC_ALL=C sort) >"$STATE_DIR/$name.manifest"
     mkdir -p "$prefix"
     cp -a "$staged/." "$prefix/"
 }
@@ -73,16 +91,21 @@ build_package() {
     [[ -n ${_DONE[$name]:-} ]] && return 0
     [[ -z ${_VISITING[$name]:-} ]] || die "dependency cycle involving '$name'"
     pkg_check "$name"
+    [[ ${PKG_KIND[$name]} != bootstrap ]] || die "$name is bootstrapped by $(pkg_recipe "$name"), not built as a package"
+    pkg_used "$name" || die "$name is not used on this platform (see BUILD_TOOLS in config/build.conf)"
     _VISITING[$name]=1
 
-    while read -r dep; do
+    local deps=()
+    mapfile -t deps < <(pkg_all_deps "$name")
+    for dep in "${deps[@]}"; do
         [[ -n $dep ]] && build_package "$dep"
-    done < <(pkg_depends "$name")
+    done
 
     _compute_key "$name"
     local key=${_PKG_KEY[$name]} stamp=$STATE_DIR/$name.stamp
     local version=${PKG_VERSION[$name]}
-    if [[ -f $stamp && $(<"$stamp") == "$key" ]] && ! in_list "$name" "${FORCE_PKGS[@]}"; then
+    if [[ -f $stamp && $(<"$stamp") == "$key" ]] && install_intact "$name" &&
+        ! in_list "$name" "${FORCE_PKGS[@]}"; then
         ok "$name $version is up to date"
     else
         run_recipe "$name" "$key"
@@ -122,6 +145,9 @@ run_recipe() {
         trap on_error ERR
         NAME=$name VERSION=$version SRC=$src BUILD=$build STAGE=$stage INSTALL_PREFIX=$prefix
         export NAME VERSION SRC BUILD STAGE INSTALL_PREFIX JOBS
+        # WORK_DIR/DIST_DIR may come from the environment; third-party makefiles
+        # must not see them (libvpx installs into $(DIST_DIR) when it is set).
+        export -n WORK_DIR DIST_DIR
         source "$ROOT_DIR/lib/buildsys.sh"
         # shellcheck disable=SC1090
         source "$(pkg_recipe "$name")"
@@ -148,7 +174,11 @@ run_recipe() {
 
 cmd_fetch() {
     local names=("$@") name failed=0
-    ((${#names[@]})) || names=("${PKG_NAMES[@]}")
+    if ((${#names[@]} == 0)); then
+        for name in "${PKG_NAMES[@]}"; do
+            if pkg_used "$name"; then names+=("$name"); fi
+        done
+    fi
     for name in "${names[@]}"; do
         pkg_check "$name"
         (fetch_source "$name") || failed=1
@@ -161,23 +191,32 @@ cmd_list() {
     local name state key
     printf '%-12s %-42s %s\n' PACKAGE VERSION STATUS
     for name in "${PKG_NAMES[@]}"; do
-        _compute_key "$name"
-        key=${_PKG_KEY[$name]}
-        if [[ ! -f $STATE_DIR/$name.stamp ]]; then state="not built"
-        elif [[ $(<"$STATE_DIR/$name.stamp") == "$key" ]]; then state="up to date"
-        else state="outdated"
+        if ! pkg_used "$name"; then state="not used on this platform"
+        elif [[ ${PKG_KIND[$name]} == bootstrap ]]; then state="bootstrapped (runs the build scripts)"
+        else
+            _compute_key "$name"
+            key=${_PKG_KEY[$name]}
+            if [[ ! -f $STATE_DIR/$name.stamp ]]; then state="not built"
+            elif [[ $(<"$STATE_DIR/$name.stamp") != "$key" ]]; then state="outdated"
+            elif ! install_intact "$name"; then state="incomplete (installed files missing)"
+            else state="up to date"
+            fi
         fi
         printf '%-12s %-42s %s\n' "$name" "${PKG_VERSION[$name]}" "$state"
     done
 }
 
-cmd_verify() { "$ROOT_DIR/scripts/verify.sh" "$DIST_DIR"; }
+cmd_verify() { "$BASH" "$ROOT_DIR/scripts/verify.sh" "$DIST_DIR"; }
 
-cmd_clean() { rm -rf -- "$SRC_DIR" "$BUILD_DIR" "$STAGE_DIR" "$LOG_DIR" "$WORK_DIR/ffmpeg"; ok "cleaned"; }
+cmd_clean() {
+    rm -rf -- "$SRC_DIR" "$BUILD_DIR" "$STAGE_DIR" "$LOG_DIR" "$WORK_DIR/ffmpeg" "$WORK_DIR/bootstrap-src"
+    ok "cleaned"
+}
 
 cmd_distclean() {
     rm -rf -- "$SRC_DIR" "$BUILD_DIR" "$STAGE_DIR" "$LOG_DIR" "$WORK_DIR/ffmpeg" \
-        "$PREFIX" "$STATE_DIR" "$DIST_DIR"
+        "$PREFIX" "$TOOLS_DIR" "$HOST_BIN_DIR" "$STATE_DIR" "$DIST_DIR" \
+        "$WORK_DIR/bootstrap" "$WORK_DIR/bootstrap-src"
     ok "removed all generated files (downloads kept in $DOWNLOAD_DIR)"
 }
 

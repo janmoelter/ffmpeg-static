@@ -33,7 +33,7 @@ require_commands() {
 # Recreate an empty directory.
 fresh_dir() { rm -rf -- "$1" && mkdir -p -- "$1"; }
 
-sha256_of() { sha256sum -- "$1" | cut -d' ' -f1; }
+sha256_of() { sha256_files "$1" | cut -d' ' -f1; } # sha256_files: lib/platform.sh
 
 # Membership test: in_list needle "${array[@]}"
 in_list() {

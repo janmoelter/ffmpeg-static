@@ -8,7 +8,8 @@
 #   BUILD            empty out-of-tree build directory
 #   STAGE            DESTDIR for `make install`; only files below
 #                    $STAGE$INSTALL_PREFIX are merged into the real prefix
-#   INSTALL_PREFIX   $PREFIX for libraries, $DIST_DIR for FFmpeg
+#   INSTALL_PREFIX   $PREFIX for libraries, $TOOLS_DIR for build tools,
+#                    $DIST_DIR for FFmpeg
 #   JOBS             parallel jobs
 # Every helper installs into $STAGE, never directly into a prefix.
 
@@ -38,6 +39,9 @@ autotools_build() {
 
 # CMake library. Source directory may be overridden with CMAKE_SOURCE_DIR.
 cmake_build() {
+    # Third-party package prefixes (macOS: Homebrew, ...) as one CMake list.
+    local ignore
+    ignore=$(IFS=';' && printf '%s' "${FOREIGN_PREFIXES[*]}")
     cmake -S "${CMAKE_SOURCE_DIR:-$SRC}" -B "$BUILD" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="$INSTALL_PREFIX" \
@@ -48,6 +52,7 @@ cmake_build() {
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
         -DBUILD_SHARED_LIBS=OFF \
+        -DCMAKE_IGNORE_PREFIX_PATH="$ignore" \
         "$@"
     cmake --build "$BUILD" --parallel "$JOBS"
     DESTDIR="$STAGE" cmake --install "$BUILD"
@@ -88,5 +93,21 @@ pc_edit() {
     local pc
     pc=$(staged_prefix)/lib/pkgconfig/$1.pc
     [[ -f $pc ]] || die "pc_edit: $pc not found"
-    sed -i -e "$2" "$pc"
+    sed_inplace "$pc" -e "$2"
+}
+
+# Add a Libs.private line to a staged pkg-config file:
+# pc_add_libs_private <pc-name> <flags...>
+pc_add_libs_private() {
+    local name=$1 pc line
+    shift
+    pc=$(staged_prefix)/lib/pkgconfig/$name.pc
+    [[ -f $pc ]] || die "pc_add_libs_private: $pc not found"
+    if grep -q '^Libs.private:' "$pc"; then
+        line=$(grep '^Libs.private:' "$pc")
+        sed_inplace "$pc" -e '/^Libs.private:/d'
+    else
+        line='Libs.private:'
+    fi
+    printf '%s %s\n' "$line" "$*" >>"$pc"
 }

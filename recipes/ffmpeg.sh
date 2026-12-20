@@ -1,4 +1,5 @@
-# FFmpeg — linked fully statically against everything in $PREFIX.
+# FFmpeg — linked statically against everything in $PREFIX (fully static on
+# Linux; on macOS only system libraries and frameworks are linked dynamically).
 #
 # Source and build trees live in $FFMPEG_SRC_DIR / $FFMPEG_BUILD_DIR; the result
 # (ffmpeg, ffprobe, licence and build information) is installed into $DIST_DIR.
@@ -14,6 +15,14 @@ depends=(
 )
 
 build() {
+    if [[ $HOST_OS == macos ]]; then
+        # configure hard-codes the GNU C++ runtime (-lstdc++) for C++ libraries
+        # (snappy, rubberband, ...). macOS only has libc++.
+        sed_inplace "$SRC/configure" -e 's/-lstdc++/-lc++/g'
+        grep -q -- '-lsnappy -lc++' "$SRC/configure" ||
+            die "ffmpeg: could not replace -lstdc++ in configure (check the snappy probe)"
+    fi
+
     cd "$BUILD"
     "$SRC/configure" \
         "${FFMPEG_FLAGS[@]}" \
@@ -34,24 +43,41 @@ build() {
     install_file 644 "$SRC/COPYING.GPLv3" "$dest/LICENSE"
     # Kept for scripts/verify.sh, which audits the libraries on the link line.
     install_file 644 ffbuild/config.mak "$dest/share/ffmpeg/config.mak"
+    if [[ $HOST_OS == macos ]]; then
+        # For FONTCONFIG_FILE (see recipes/fontconfig.sh and README, Limitations).
+        install_file 644 "$PREFIX/share/fontconfig/fonts.conf" "$dest/etc/fonts/fonts.conf"
+    fi
     write_buildinfo >"$dest/BUILDINFO"
-    (cd "$dest" && sha256sum bin/ffmpeg bin/ffprobe >SHA256SUMS)
+    (cd "$dest" && sha256_files bin/ffmpeg bin/ffprobe >SHA256SUMS)
 }
 
 # Human-readable record of what went into this build.
 write_buildinfo() {
     local name
-    echo "FFmpeg $VERSION (static build)"
-    echo "Built:        $(date -u +%Y-%m-%dT%H:%M:%SZ) on $(uname -sm)"
+    if [[ $HOST_OS == macos ]]; then
+        echo "FFmpeg $VERSION (macOS, statically linked libraries)"
+        echo "Built:        $(date -u +%Y-%m-%dT%H:%M:%SZ) on $(uname -sm)"
+        echo "Requires:     macOS $MACOSX_DEPLOYMENT_TARGET or later, $HOST_ARCH"
+    else
+        echo "FFmpeg $VERSION (static build)"
+        echo "Built:        $(date -u +%Y-%m-%dT%H:%M:%SZ) on $(uname -sm)"
+    fi
     echo
     echo "Configure flags:"
     printf '  %s\n' "${FFMPEG_FLAGS[@]}" "${FFMPEG_REQUIRED_EXTRA_FLAGS[@]}" "${FFMPEG_USER_FLAGS[@]}"
     echo
     echo "Components:"
     for name in "${PKG_NAMES[@]}"; do
-        printf '  %-12s %s\n' "$name" "${PKG_VERSION[$name]}"
+        if [[ ${PKG_KIND[$name]} == lib ]]; then printf '  %-12s %s\n' "$name" "${PKG_VERSION[$name]}"; fi
     done
     echo
-    echo "Host build tools:"
+    echo "Build tools (built from source):"
+    for name in "${PKG_NAMES[@]}"; do
+        if pkg_used "$name" && [[ ${PKG_KIND[$name]} != lib ]]; then
+            printf '  %-12s %s\n' "$name" "${PKG_VERSION[$name]}"
+        fi
+    done
+    echo
+    echo "Host toolchain:"
     sed 's/^/  /' <<<"$HOST_TOOLS_VERSIONS"
 }

@@ -15,5 +15,5 @@ build() {
         -Dtests=disabled
     # rubberband.pc declares no private libraries; a static link needs the C++
     # runtime and libm.
-    pc_edit rubberband '/^Libs:/a Libs.private: -lstdc++ -lm'
+    pc_add_libs_private rubberband "-l$CXX_RUNTIME" -lm
 }

@@ -5,8 +5,9 @@
 # FFmpeg's ffbuild/config.mak lists every library configure decided to link,
 # whether found through pkg-config --static or through its own header/-l probes
 # (FFmpeg auto-detects e.g. bzlib, lzma and zlib that way). Each -l must resolve to
-# a static archive in $PREFIX or be a toolchain library (TOOLCHAIN_LIBS); anything
-# else was picked up from the host.
+# a static archive in $PREFIX or be a toolchain library (TOOLCHAIN_LIBS) or, on
+# macOS, a library of the SDK (part of every macOS installation, e.g. libiconv);
+# anything else was picked up from the host.
 #
 # Sets: LINK_FROM_PREFIX LINK_FROM_TOOLCHAIN LINK_FOREIGN LINK_FOREIGN_DIRS
 # Returns non-zero if LINK_FOREIGN or LINK_FOREIGN_DIRS is non-empty.
@@ -17,7 +18,7 @@ audit_link_libs() {
 
     while read -r lib; do
         if [[ -f $PREFIX/lib/lib$lib.a ]]; then LINK_FROM_PREFIX+=("$lib")
-        elif in_list "$lib" "${TOOLCHAIN_LIBS[@]}"; then LINK_FROM_TOOLCHAIN+=("$lib")
+        elif in_list "$lib" "${TOOLCHAIN_LIBS[@]}" || _is_sdk_lib "$lib"; then LINK_FROM_TOOLCHAIN+=("$lib")
         else LINK_FOREIGN+=("$lib")
         fi
     done < <(_link_flags "$config_mak" l)
@@ -28,6 +29,8 @@ audit_link_libs() {
 
     ((${#LINK_FOREIGN[@]} == 0 && ${#LINK_FOREIGN_DIRS[@]} == 0))
 }
+
+_is_sdk_lib() { [[ $HOST_OS == macos && -e $SDKROOT/usr/lib/lib$1.tbd ]]; }
 
 # Unique values of -<letter> flags on the link-related lines of config.mak.
 _link_flags() {
@@ -40,8 +43,8 @@ audit_failure_hint() {
 Libraries not built by this environment were picked up from the host:
     ${LINK_FOREIGN[*]/#/-l} ${LINK_FOREIGN_DIRS[*]/#/-L}
 FFmpeg auto-detects some libraries (e.g. bzlib, lzma) by probing the system
-headers. Either remove the corresponding -dev packages from the build host, or
-disable the auto-detection explicitly, e.g.:
+headers. Either remove the corresponding packages from the build host (Linux:
+-dev packages), or disable the auto-detection explicitly, e.g.:
     FFMPEG_USER_FLAGS="--disable-bzlib --disable-lzma" ./build.sh
 HINT
 }

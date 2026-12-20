@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Verify the final FFmpeg build:
-#   1. ffmpeg/ffprobe are static executables without any dynamic dependency;
+#   1. Linux: ffmpeg/ffprobe are static executables without any dynamic
+#      dependency. macOS: they depend only on libraries and frameworks that are
+#      part of macOS, and target the configured macOS version and architecture;
 #   2. every requested configure flag is present in the binary's configuration;
 #   3. every requested external library is actually usable (encoder, decoder,
 #      filter or protocol is registered);
@@ -10,10 +12,12 @@
 #
 # Usage: scripts/verify.sh [DIST_DIR]      (exit status 0 = all checks passed)
 set -Eeuo pipefail
-shopt -s globstar
 
 ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+source "$ROOT_DIR/lib/bash-guard.sh" # may re-execute this script under the pinned bash
+shopt -s globstar
 source "$ROOT_DIR/lib/common.sh"
+source "$ROOT_DIR/lib/platform.sh"
 source "$ROOT_DIR/lib/audit.sh"
 source "$ROOT_DIR/config/build.conf"
 DIST_DIR=${1:-$DIST_DIR}
@@ -26,20 +30,53 @@ fail() { printf '  %s✗%s %s\n' "$_C_ERR" "$_C_OFF" "$*" >&2; failures=$((failu
 
 [[ -x $FFMPEG && -x $FFPROBE ]] || die "ffmpeg/ffprobe not found in $DIST_DIR/bin (build first)"
 
-# --- 1. static linkage -----------------------------------------------------------
-log "Checking linkage"
-for bin in "$FFMPEG" "$FFPROBE"; do
-    b=${bin##*/}
+# --- 1. linkage ----------------------------------------------------------------------
+check_linkage_linux() {
+    local bin=$1 b=${1##*/} desc needed
     desc=$(file -b "$bin")
     if [[ $desc == *"statically linked"* || $desc == *"static-pie linked"* ]]; then
         ok "$b: $(cut -d, -f1-2 <<<"$desc"), statically linked"
     else
         fail "$b: not statically linked ($desc)"
     fi
-    if readelf -l "$bin" | grep -q 'INTERP'; then fail "$b: has a program interpreter (dynamic loader)"; fi
+    if grep -q 'INTERP' <<<"$(readelf -l "$bin")"; then fail "$b: has a program interpreter (dynamic loader)"; fi
     needed=$(readelf -d "$bin" 2>/dev/null | grep '(NEEDED)' || true)
     if [[ -z $needed ]]; then ok "$b: no NEEDED entries"; else fail "$b: dynamic dependencies:"$'\n'"$needed"; fi
     if ldd "$bin" >/dev/null 2>&1; then fail "$b: ldd reports dynamic dependencies"; fi
+}
+
+# macOS has no static libc, so "static" means: every third-party library is
+# linked in, and the only dynamic dependencies are part of macOS itself.
+check_linkage_macos() {
+    local bin=$1 b=${1##*/} desc archs minos dep name system=()
+    desc=$(file -b "$bin")
+    [[ $desc == *"Mach-O 64-bit executable"* ]] || fail "$b: not a Mach-O executable ($desc)"
+    archs=$(lipo -archs "$bin")
+    [[ $archs == "$HOST_ARCH" ]] || fail "$b: architectures '$archs', expected '$HOST_ARCH'"
+    minos=$(otool -l "$bin" | awk '$1 == "cmd" { bv = ($2 == "LC_BUILD_VERSION") } bv && $1 == "minos" { print $2; exit }')
+    [[ $minos == "$MACOSX_DEPLOYMENT_TARGET" ]] ||
+        fail "$b: minimum macOS version is '$minos', expected '$MACOSX_DEPLOYMENT_TARGET'"
+    while read -r dep; do
+        case $dep in
+            /usr/lib/* | /System/Library/Frameworks/*) ;;
+            *) fail "$b: depends on a library that is not part of macOS: $dep"; continue ;;
+        esac
+        # A system copy of a library that was built in the prefix (e.g. the SDK's
+        # libz or libxml2) means the prefix was bypassed.
+        name=${dep##*/}
+        name=${name%%.*}
+        if [[ $dep == /usr/lib/* && -e $PREFIX/lib/$name.a ]]; then
+            fail "$b: links the system $dep instead of $PREFIX/lib/$name.a"
+        fi
+        system+=("$name")
+    done < <(otool -L "$bin" | tail -n +2 | awk '{ print $1 }')
+    codesign --verify "$bin" 2>/dev/null || fail "$b: invalid code signature"
+    ok "$b: $archs, macOS >= $minos, system dependencies only: ${system[*]}"
+}
+
+log "Checking linkage"
+for bin in "$FFMPEG" "$FFPROBE"; do
+    "check_linkage_$HOST_OS" "$bin"
 done
 
 # --- 2. configuration flags --------------------------------------------------------
@@ -85,6 +122,15 @@ FEATURE_CHECKS=(
     "libxml2       -demuxers   dash"
     "libzimg       -filters    zscale"
 )
+# The Apple frameworks FFmpeg detects automatically (not part of FFMPEG_FLAGS).
+if [[ $HOST_OS == macos ]]; then
+    FEATURE_CHECKS+=(
+        "videotoolbox  -encoders   h264_videotoolbox"
+        "videotoolbox  -encoders   hevc_videotoolbox"
+        "audiotoolbox  -encoders   aac_at"
+        "avfoundation  -devices    avfoundation"
+    )
+fi
 declare -A listings=()
 for entry in "${FEATURE_CHECKS[@]}"; do
     read -r lib listing component <<<"$entry"
@@ -116,8 +162,14 @@ else
     audit_failure_hint
     fail "host libraries on the link line: ${LINK_FOREIGN[*]} ${LINK_FOREIGN_DIRS[*]}"
 fi
-for so in "$PREFIX"/lib/*.so*; do
+for so in "$PREFIX"/lib/*.so* "$PREFIX"/lib/*.dylib; do
     [[ -e $so ]] && fail "shared library in prefix: $so"
+done
+# Paths of third-party package managers (macOS: Homebrew, ...) must not appear in
+# anything the build produced or links against.
+for foreign in "${FOREIGN_PREFIXES[@]}"; do
+    hits=$(grep -rlF -- "$foreign/" "$CONFIG_MAK" "$PREFIX/lib/pkgconfig" "$PREFIX/lib/cmake" 2>/dev/null || true)
+    [[ -z $hits ]] || fail "references to $foreign in:"$'\n'"$hits"
 done
 
 # --- 5. smoke test ------------------------------------------------------------------------
@@ -139,13 +191,21 @@ smoke vp9.webm -f lavfi -i testsrc2=d=1:s=320x240 -f lavfi -i sine=d=1 -c:v libv
 smoke av1.mkv -f lavfi -i testsrc2=d=0.2:s=160x120 -c:v libaom-av1 -cpu-used 8 -usage realtime
 smoke scaled.png -f lavfi -i testsrc2=s=320x240:d=0.04 -frames:v 1 -vf zscale=w=160:h=120
 # drawtext resolves the font through fontconfig, which needs fonts on the host.
-if [[ -f /etc/fonts/fonts.conf ]] && compgen -G '/usr/share/fonts/**/*.[ot]tf' >/dev/null; then
+# On macOS fontconfig finds the system fonts without a configuration file.
+host_has_fonts() {
+    if [[ $HOST_OS == macos ]]; then
+        [[ -d /System/Library/Fonts ]]
+    else
+        [[ -f /etc/fonts/fonts.conf ]] && compgen -G '/usr/share/fonts/**/*.[ot]tf' >/dev/null
+    fi
+}
+if host_has_fonts; then
     smoke text.png -f lavfi -i color=c=black:s=320x240:d=0.04 -frames:v 1 \
         -vf "drawtext=font=Sans:text=static:fontcolor=white:fontsize=20"
 else
     warn "no system fonts/fontconfig configuration found; skipping drawtext smoke test"
 fi
-if "$FFPROBE" -v error -show_entries stream=codec_name -of csv=p=0 "$tmp/av1.mkv" | grep -q av1; then
+if grep -q av1 <<<"$("$FFPROBE" -v error -show_entries stream=codec_name -of csv=p=0 "$tmp/av1.mkv")"; then
     ok "ffprobe reads AV1 (dav1d)"
 else
     fail "ffprobe failed on AV1 sample"

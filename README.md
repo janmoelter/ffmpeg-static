@@ -1,27 +1,36 @@
 # Static FFmpeg build environment
 
-A reproducible, self-contained environment that builds a **fully statically linked
-FFmpeg** (`ffmpeg`, `ffprobe`) plus every third-party library it uses, all from
-source, into an isolated prefix.
+A reproducible, self-contained environment that builds **FFmpeg** (`ffmpeg`,
+`ffprobe`) plus every third-party library it uses, all from source, into an
+isolated prefix, and links them statically:
+
+- **Linux:** a **fully statically linked** executable.
+- **macOS (Apple silicon):** all third-party libraries are linked statically;
+  the only dynamic dependencies are libraries and frameworks that are part of
+  macOS (macOS has no static C library). See [macOS](#macos).
 
 ```bash
 ./build.sh            # download, build everything, verify  →  dist/bin/ffmpeg
 ```
 
 - Every library linked into FFmpeg is built from a pinned, checksum-verified
-  source. No `-dev` packages are used.
+  source. No `-dev` packages and no Homebrew packages are used.
 - The build tools that affect the result (meson, ninja, pkgconf, autotools,
   gperf, and nasm on x86) are also built from pinned sources. The build needs no
   root privileges and doesn't depend on the host's tool versions.
 - `scripts/verify.sh` proves the result:
-  - the binaries have no dynamic dependencies,
+  - the binaries have no dynamic dependencies (macOS: none outside macOS itself),
   - every requested configure flag is present,
   - every requested library is registered and works,
   - no host library ended up on the link line.
+- A GitHub Actions workflow builds the macOS version and publishes it (see
+  [GitHub Actions](#github-actions)).
 
 Tested on Debian 13 (trixie), aarch64, GCC 14.2, CMake 3.31: a clean build takes
 about 6–7 minutes with 10 jobs. The x86-specific path (building nasm and
 assembling the x86 SIMD code) is implemented but wasn't run in that environment.
+The macOS path targets the GitHub `macos-26` runner (macOS 26, Apple silicon,
+Xcode 26.6).
 
 ---
 
@@ -36,14 +45,18 @@ assembling the x86 SIMD code) is implemented but wasn't run in that environment.
 7. [FFmpeg flags](#ffmpeg-flags)
 8. [How isolation and static linking are enforced](#how-isolation-and-static-linking-are-enforced)
 9. [Per-library build decisions](#per-library-build-decisions)
-10. [Limitations](#limitations)
-11. [Verification](#verification)
-12. [Troubleshooting](#troubleshooting)
-13. [Porting to other distributions and architectures](#porting-to-other-distributions-and-architectures)
+10. [macOS](#macos)
+11. [GitHub Actions](#github-actions)
+12. [Limitations](#limitations)
+13. [Verification](#verification)
+14. [Troubleshooting](#troubleshooting)
+15. [Porting to other distributions and architectures](#porting-to-other-distributions-and-architectures)
 
 ---
 
 ## Prerequisites
+
+### Linux
 
 Debian with `build-essential`, CMake and Git, plus a handful of standard
 utilities that are present on almost every Debian installation:
@@ -59,7 +72,7 @@ sudo apt-get install build-essential cmake git \
 | `cmake` (tested with 3.31) | CMake-based libraries |
 | `git` | the x264 checkout |
 | `curl`, `ca-certificates` | downloads |
-| `python3` | meson, ninja bootstrap, fontconfig/harfbuzz build scripts |
+| `python3` (>= 3.10) | meson, ninja bootstrap, fontconfig/harfbuzz build scripts |
 | `perl` | autotools, libaom, FFmpeg documentation |
 | `xz-utils`, `bzip2` | unpacking archives |
 | `file` | verification |
@@ -73,6 +86,25 @@ autoconf, automake, libtool, m4, gperf, and nasm (x86 only). The output then
 doesn't depend on whichever versions a distribution ships. Using the distribution's
 packages instead would also work. Pinned copies were chosen for reproducibility.
 
+### macOS
+
+macOS 26 on Apple silicon with the Xcode Command Line Tools (or Xcode), CMake
+and Python >= 3.10:
+
+| Tool | Used for |
+|---|---|
+| Xcode / Command Line Tools | `clang`, `clang++`, `make`, `git`, the macOS SDK; `otool`, `lipo`, `codesign` for verification |
+| `cmake` | CMake-based libraries (any installation; on the GitHub runner, the image's) |
+| `python3` (>= 3.10) | meson, ninja bootstrap. The `/usr/bin/python3` of the Command Line Tools (3.9) is too old; use e.g. the python.org installer. |
+| `curl`, `perl`, `tar`, `shasum`, `file` | part of macOS |
+
+Nothing from Homebrew (or MacPorts) is used, even if it is installed: the build
+runs with a `PATH` of only the system directories and `work/tools`, and only
+`cmake` and `python3` are taken from wherever they are installed
+(`HOST_PATH_TOOLS`). macOS ships bash 3.2, which is too old for the build
+scripts, so `build.sh` first builds the pinned bash from `config/packages.conf`
+into `work/bootstrap` (about a minute) and re-runs itself with it.
+
 Disk space: about 2.1 GB for `work/` (downloads included) and about 100 MB for `dist/`.
 
 ## Usage
@@ -83,7 +115,8 @@ Disk space: about 2.1 GB for `work/` (downloads included) and about 100 MB for `
 Commands:
   all                 build tools, libraries and FFmpeg, then verify (default)
   build <pkg>...      build the given packages (and their dependencies)
-  fetch [pkg]...      download and verify sources (all packages if none given)
+  fetch [pkg]...      download and verify sources (all packages used on this
+                      platform if none given)
   verify              check the binaries in dist/
   list                show packages, versions and build status
   clean               remove src/, build/, stage/ and logs/ (keeps downloads,
@@ -115,7 +148,8 @@ key** in `work/state/<pkg>.stamp`. The key is a hash over:
 - the package's registry entry (version, URL, checksum),
 - its recipe file,
 - the shared build helpers and `config/build.conf`,
-- the compiler version and target architecture,
+- the host toolchain (compiler, CMake and Python versions; on macOS also the SDK
+  version and the deployment target), the OS and the architecture,
 - the keys of all its dependencies and of the build tools.
 
 A package is rebuilt only when its key changes. Because the key includes the keys
@@ -126,7 +160,9 @@ Each build of a package starts from a clean source extraction and an empty build
 directory. A failed or interrupted build leaves no stamp, so the next run
 retries it. Before a package is reinstalled, the files it installed last time are
 removed (see the manifests in `work/state/`), so upgrades never leave stale
-headers or libraries in the prefix.
+headers or libraries in the prefix. A package whose installed files have gone
+missing (for example a deleted `dist/`, or a prefix restored only partly from a
+CI cache) counts as not built.
 
 ## Directory layout
 
@@ -137,20 +173,28 @@ headers or libraries in the prefix.
 │   ├── build.conf           paths, jobs, compiler flags, build tools, FFmpeg flags
 │   └── packages.conf        central registry: versions, URLs, SHA-256 checksums
 ├── lib/
+│   ├── bash-guard.sh        re-runs the scripts under a suitable bash (macOS: the pinned one)
 │   ├── common.sh            logging, error handling, small helpers
+│   ├── platform.sh          Linux/macOS detection and portable command wrappers
 │   ├── packages.sh          registry, download + verification, extraction, build keys
 │   ├── env.sh               hermetic build environment (PATH, pkg-config, CMake, flags)
 │   ├── buildsys.sh          reusable helpers: configure_make, autotools_build,
-│   │                        cmake_build, meson_build, pc_edit, install_file
+│   │                        cmake_build, meson_build, pc_edit, pc_add_libs_private,
+│   │                        install_file
 │   └── audit.sh             link-line provenance audit (host library leak detection)
 ├── recipes/
 │   ├── tools/<tool>.sh      build tools (installed into work/tools)
 │   ├── <library>.sh         one recipe per library (installed into work/prefix)
 │   └── ffmpeg.sh            FFmpeg itself (installed into dist/)
 ├── scripts/
+│   ├── bootstrap-bash.sh    builds the pinned bash (macOS), plain sh
 │   └── verify.sh            final verification of dist/
+├── .github/workflows/
+│   └── build-macos.yml      macOS build, artifact upload and releases
 ├── work/                    (generated) everything produced during the build
 │   ├── downloads/           source archives and the x264 git mirror (cache)
+│   ├── bootstrap/           macOS: the pinned bash that runs the build scripts
+│   ├── host-bin/            macOS: links to the allowed host tools (cmake, python3)
 │   ├── src/<pkg>/           extracted dependency sources (fresh for every build)
 │   ├── build/<pkg>/         out-of-tree build directories
 │   ├── stage/<pkg>/         DESTDIR staging area (removed after merging)
@@ -166,6 +210,7 @@ headers or libraries in the prefix.
     ├── BUILDINFO            versions of all components and configure flags
     ├── SHA256SUMS           checksums of the binaries
     ├── LICENSE              GPLv3 (the binaries are GPLv3 because of --enable-gpl --enable-version3)
+    ├── etc/fonts/fonts.conf macOS: fontconfig configuration for FONTCONFIG_FILE (see Limitations)
     └── share/ffmpeg/config.mak   FFmpeg's link configuration (used by verify.sh)
 ```
 
@@ -183,12 +228,17 @@ can be overridden from the environment.
 |---|---|---|
 | `WORK_DIR` | `./work` | root of all generated files |
 | `DIST_DIR` | `./dist` | final artifacts |
-| `JOBS` | `nproc` | parallel jobs (also `-j`) |
+| `JOBS` | number of CPUs | parallel jobs (also `-j`) |
 | `VERBOSE` | `0` | `1` streams build output (also `-v`) |
 | `OPT_CFLAGS` | `-O2 -pipe` | optimisation flags for all libraries |
 | `SOURCE_DATE_EPOCH` | 2025-01-01 | fixed timestamp for tools that embed dates |
 | `FFMPEG_USER_FLAGS` | *(empty)* | extra FFmpeg configure flags for local experiments |
+| `CC`, `CXX` | `gcc`/`g++` (Linux), `clang`/`clang++` (macOS) | compilers |
+| `MACOSX_DEPLOYMENT_TARGET` | `26.0` | macOS only: oldest macOS version the binaries run on |
 | `BUILD_TOOLS` | — | build tools built before any library (nasm added on x86) |
+| `HOST_TOOLS` | — | commands required on the host, per OS |
+| `HOST_PATH_TOOLS` | `cmake python3` | macOS only: host tools taken from outside the system directories |
+| `FOREIGN_PREFIXES` | `/opt/homebrew /usr/local /opt/local` | macOS only: package-manager prefixes that CMake ignores and `verify.sh` rejects |
 | `FFMPEG_FLAGS` | — | the requested FFmpeg configuration (verified flag by flag) |
 | `FFMPEG_REQUIRED_EXTRA_FLAGS` | — | technically required additions, see [FFmpeg flags](#ffmpeg-flags) |
 | `TOOLCHAIN_LIBS` | — | libraries that may come from the compiler or libc rather than the prefix |
@@ -207,7 +257,13 @@ URL) and `${V//./_}` (as in the expat release tag). Git sources use a `git+` URL
 a full commit id as the version and `git` as the checksum (the commit id is the
 integrity check).
 
-Build options for a package live in its recipe, `recipes/<name>.sh`.
+The entry type says what the package is: `pkg` for libraries and FFmpeg
+(recipe `recipes/<name>.sh`), `tool` for build tools (recipe
+`recipes/tools/<name>.sh`, installed into `work/tools`; `BUILD_TOOLS` selects
+which ones a platform builds) and `bootstrap` for the bash that
+`scripts/bootstrap-bash.sh` builds on macOS.
+
+Build options for a package live in its recipe.
 
 ## Updating versions and adding packages
 
@@ -245,10 +301,11 @@ fetched automatically when the commit is missing.
    ```
 
    Inside `build()` these variables are available: `$SRC`, `$BUILD`, `$STAGE`,
-   `$INSTALL_PREFIX`, `$NAME`, `$VERSION` and `$JOBS`. The helpers are
-   `meson_build`, `cmake_build`, `autotools_build`, `configure_make` (custom
-   configure scripts), `pc_edit` (fix a `.pc` file for static linking) and
-   `install_file`.
+   `$INSTALL_PREFIX`, `$NAME`, `$VERSION` and `$JOBS`, plus `$HOST_OS` (`linux`
+   or `macos`), `$HOST_ARCH` and `$CXX_RUNTIME` (`stdc++` or `c++`). The helpers
+   are `meson_build`, `cmake_build`, `autotools_build`, `configure_make` (custom
+   configure scripts), `pc_edit` and `pc_add_libs_private` (fix a `.pc` file for
+   static linking), `install_file` and `sed_inplace` (portable `sed -i`).
 3. Add it to `depends` in `recipes/ffmpeg.sh` (or in the recipe of the library
    that needs it), and the FFmpeg flag to `FFMPEG_FLAGS`.
 4. Optionally add a feature check to `FEATURE_CHECKS` in `scripts/verify.sh`.
@@ -272,7 +329,7 @@ ffmpeg
 │                       └── fribidi★
 ├── libbluray ──────────┬── libudfread★
 │                       └── libxml2
-├── libxml2                   (iconv from glibc)
+├── libxml2                   (iconv from glibc / macOS)
 ├── libtheora ── libogg★
 ├── libvorbis ── libogg★
 ├── libaom, dav1d, libvpx, x264, x265, openh264, openjpeg, libwebp (incl. libsharpyuv, libwebpmux)
@@ -281,6 +338,7 @@ ffmpeg
 └── zlib★                     (auto-detected by FFmpeg: PNG, TIFF, EXR, ... codecs)
 
 build tools: m4 → autoconf → automake; m4 → libtool; gperf; pkgconf; ninja; meson; nasm (x86 only)
+bootstrap:   bash (macOS only; runs the build scripts, not linked into anything)
 ```
 
 ### Additional dependencies and why they are needed
@@ -317,18 +375,24 @@ The 28 requested flags in `FFMPEG_FLAGS` are passed unchanged. `scripts/verify.s
 checks each one against `ffmpeg -buildconf`, and checks the `-tessus` version
 suffix.
 
-Four additional flags (`FFMPEG_REQUIRED_EXTRA_FLAGS`) are **technically
+A few additional flags (`FFMPEG_REQUIRED_EXTRA_FLAGS`) are **technically
 required**:
 
 | Flag | Why |
 |---|---|
+| `--cc=<CC>`, `--cxx=<CXX>` | FFmpeg's configure ignores `$CC`/`$CXX`; this keeps it on the same compiler as the libraries. |
 | `--extra-cflags=-I<prefix>/include` | libmp3lame, libsnappy and libsoxr are probed by FFmpeg **without** pkg-config, so the compiler must be pointed at the prefix (and the prefix must take precedence over `/usr/include`). |
 | `--extra-ldflags=-L<prefix>/lib` | Same reason, for the linker. |
-| `--extra-ldexeflags=-static` | `--pkg-config-flags=--static` only selects the static dependency lists. Without `-static` the executables still link glibc, libm and libstdc++ dynamically. |
 | `--extra-libs=-lm` | FFmpeg probes libsoxr with a bare `-lsoxr`. A shared libsoxr records its libm dependency itself; a static archive can't, so the probe (and the final link) fails without libm. |
+| `--extra-ldexeflags=-static` (Linux only) | `--pkg-config-flags=--static` only selects the static dependency lists. Without `-static` the executables still link glibc, libm and libstdc++ dynamically. macOS doesn't support static executables. |
+
+On macOS, FFmpeg's `configure` is also patched in the fresh source copy: it
+hard-codes `-lstdc++` for C++ libraries (snappy, rubberband), and macOS only has
+libc++ (`-lc++`).
 
 No other flags are added. In particular FFmpeg's auto-detection is left enabled,
-so FFmpeg keeps its zlib-based codecs and iconv. Leaks are prevented and detected
+so FFmpeg keeps its zlib-based codecs and iconv, and on macOS the Apple
+frameworks (VideoToolbox, AudioToolbox, AVFoundation, Core Image, ...). Leaks are prevented and detected
 instead (see the next section). Nothing is ever silently dropped. Use
 `FFMPEG_USER_FLAGS` to add local flags; they are recorded in `dist/BUILDINFO`.
 
@@ -340,15 +404,20 @@ so `--pkg-config=` isn't needed.
 Several layers each close a different path by which a host library could get in.
 
 1. **Sanitised environment** (`lib/env.sh`). Variables that would add search
-   paths are cleared: `CPATH`, `LIBRARY_PATH`, `LD_LIBRARY_PATH`,
+   paths are cleared: `CPATH`, `LIBRARY_PATH`, `LD_LIBRARY_PATH`, `DYLD_*`,
    `PKG_CONFIG_PATH`, `ACLOCAL_PATH`, `CMAKE_*_PATH` and others. The build also
-   uses fixed `LC_ALL=C`, `TZ=UTC` and `SOURCE_DATE_EPOCH`.
+   uses fixed `LC_ALL=C`, `TZ=UTC` and `SOURCE_DATE_EPOCH`. `work/tools` comes
+   first on `PATH`. On macOS, `PATH` is reduced to `work/tools`, the system
+   directories and `work/host-bin` (links to `cmake` and `python3` only), so no
+   Homebrew/MacPorts/`/usr/local` program or library is ever found.
 2. **pkg-config** is the pinned pkgconf. `PKG_CONFIG_LIBDIR` *replaces* its default
    search path with `work/prefix/{lib,share}/pkgconfig`, so the host's
    `/usr/lib/*/pkgconfig` is never consulted, and every lookup that goes through
    pkg-config resolves in the prefix or fails.
 3. **CMake** gets `CMAKE_PREFIX_PATH=<prefix>`, has the user and system package
-   registries disabled, and gets `BUILD_SHARED_LIBS=OFF`.
+   registries disabled, and gets `BUILD_SHARED_LIBS=OFF`. On macOS it also
+   ignores the package-manager prefixes (`CMAKE_IGNORE_PREFIX_PATH`), which it
+   would otherwise search by default.
 4. **Meson** uses `--default-library=static`, `-Dprefer_static=true` and
    `--wrap-mode=nofallback`, so meson can't quietly build or download a bundled
    subproject instead of using the prefix.
@@ -359,24 +428,27 @@ Several layers each close a different path by which a host library could get in.
    that isn't wanted, rather than relying on auto-detection.
 7. **Staged installs.** Every package installs into `work/stage/<pkg>` (DESTDIR)
    first. Only files below the prefix are merged. Libtool `.la` files are dropped,
-   and the build **fails if any shared library (`.so`) shows up** in the prefix.
-8. **`.pc` fixes for static linking** (`pc_edit`) where upstream files are
-   incomplete:
-   - openh264 and rubberband lack `-lstdc++`/`-lm`;
+   and the build **fails if any shared library (`.so`, `.dylib`) shows up** in the prefix.
+8. **`.pc` fixes for static linking** (`pc_edit`, `pc_add_libs_private`) where
+   upstream files are incomplete:
+   - openh264 and rubberband lack the C++ runtime (`-lstdc++`, macOS `-lc++`) and `-lm`;
    - x265 lists `-lgcc_s`, which exists only as a shared library.
 9. **Link audit** (`lib/audit.sh`). Right after FFmpeg's `configure`, before the
    long compile, every `-l` and `-L` in `ffbuild/config.mak` is checked. Each
    library must exist as `lib<name>.a` in the prefix or be part of the C/C++
    toolchain (`TOOLCHAIN_LIBS`: libc, libm, libpthread, libdl, librt, libstdc++,
-   libgcc, libatomic, …). Otherwise the build stops. This catches FFmpeg's own
-   header probes, such as `bzlib`/`lzma` on a host with `libbz2-dev`/`liblzma-dev`
-   installed. The same audit runs again in `verify.sh`.
+   libgcc, libatomic, …; on macOS libSystem and libc++). On macOS, libraries
+   that the SDK provides (libiconv, libbz2, …) are accepted too, since they are
+   part of every macOS installation. Otherwise the build stops. On Linux this
+   catches FFmpeg's own header probes, such as `bzlib`/`lzma` on a host with
+   `libbz2-dev`/`liblzma-dev` installed. The same audit runs again in `verify.sh`.
 10. **Final verification** of the binaries themselves (see
     [Verification](#verification)).
 
 Not built from source: the C/C++ toolchain runtime, meaning glibc (static
 `libc.a`, `libm.a`, …), libstdc++ and libgcc. They come with `build-essential`,
-are part of the compiler, and are linked statically.
+are part of the compiler, and are linked statically. On macOS: libSystem, libc++
+and the frameworks, which are part of the OS and linked dynamically.
 
 ## Per-library build decisions
 
@@ -384,37 +456,107 @@ are part of the compiler, and are linked statically.
 |---|---|---|
 | zlib | own configure | `--static`; in-tree build (zlib's configure doesn't support out-of-tree builds) |
 | expat | CMake | tools, examples, tests and docs off |
-| libxml2 | meson | iconv from glibc; zlib/ICU/readline/Python/modules/HTTP off |
+| libxml2 | meson | iconv from glibc (macOS: system libiconv); zlib/ICU/readline/Python/modules/HTTP off |
 | freetype | meson | zlib from the prefix; harfbuzz/png/bzip2/brotli off (see the cycle above) |
 | fribidi | meson | library only |
 | harfbuzz | meson | core + FreeType; GLib/ICU/Cairo/subset/raster/vector/gpu off |
-| fontconfig | meson | expat backend; `sysconfdir=/etc`, `localstatedir=/var` (see Limitations); NLS, tools, tests and cache build off |
+| fontconfig | autotools | expat backend; `sysconfdir=/etc`, `localstatedir=/var` (see Limitations); NLS, docs, iconv and cache build off; macOS: `fonts.conf` shipped in `dist/etc/fonts` |
 | libass | meson | fontconfig on; libunibreak off; asm on |
 | libudfread | meson | — |
 | libbluray | meson | libudfread external, libxml2 on; BD-J, freetype and fontconfig off |
 | dav1d | meson | tools, tests and xxhash muxer off |
 | libaom | CMake | apps, examples, tests and docs off |
 | lame | autotools | frontend off; **decoder off** (LAME 4.0 moved it to an external libmpg123, and FFmpeg only uses the encoder) |
-| openh264 | meson | `.pc` patched with `-lstdc++` |
+| openh264 | meson | `.pc` patched with the C++ runtime |
 | openjpeg | CMake | codec executables off (they would need png/tiff/lcms2) |
 | opus | meson | tests, docs and extra programs off |
-| rubberband | meson | built-in FFT + resampler; JNI/LADSPA/LV2/Vamp/CLI off; `.pc` patched with `-lstdc++ -lm` |
-| snappy | CMake | tests and benchmarks off (no `.pc`; FFmpeg uses `-lsnappy -lstdc++`) |
+| rubberband | meson | built-in FFT + resampler; JNI/LADSPA/LV2/Vamp/CLI off; `.pc` patched with the C++ runtime and `-lm` |
+| snappy | CMake | tests and benchmarks off (no `.pc`; FFmpeg uses `-lsnappy -lstdc++`, `-lc++` on macOS) |
 | soxr | CMake | OpenMP off (it would add libgomp), libsamplerate bindings off |
 | speex | autotools | library only (`--disable-binaries`) |
 | libogg / libvorbis / libtheora | autotools | examples, docs and SDL/png test programs off |
-| libvpx | own configure | `--enable-vp9-highbitdepth`; tools, examples, tests and docs off |
+| libvpx | own configure | `--enable-vp9-highbitdepth`; tools, examples, tests and docs off; macOS: explicit `--target=arm64-darwin25-gcc` |
 | libwebp | CMake | libwebp + libwebpmux + libsharpyuv; all CLI tools off |
 | x264 | own configure | git checkout of the `stable` branch; all bit depths and chroma formats; CLI and lavf/ffms/gpac/lsmash off |
 | x265 | CMake (`source/`) | 8-bit; CLI and libnuma off; `-lgcc_s` removed from `.pc` |
 | zimg | autotools | `autoreconf -fi` (no generated configure in the archive) |
+
+## macOS
+
+`./build.sh` works the same way on macOS (Apple silicon). What differs:
+
+- **Linking.** Apple doesn't ship a static C library, and static executables
+  aren't supported. All third-party libraries are still built as static archives
+  and linked into the binaries. The only dynamic dependencies are
+  `/usr/lib/libSystem.B.dylib`, `/usr/lib/libc++.1.dylib`, possibly other
+  libraries of `/usr/lib` (such as libiconv, libbz2) and Apple frameworks under
+  `/System/Library/Frameworks`. All of them are part of every macOS installation.
+  `verify.sh` checks this with `otool -L`.
+- **Apple frameworks** that FFmpeg detects automatically stay enabled:
+  VideoToolbox (`h264_videotoolbox`, `hevc_videotoolbox`, hardware decoding),
+  AudioToolbox (`aac_at`, ...), AVFoundation (camera/screen capture), Core Image
+  and others.
+- **Deployment target.** `MACOSX_DEPLOYMENT_TARGET` (default `26.0`) is the
+  oldest macOS version the binaries run on. It is exported to every build and
+  checked in the binaries.
+- **Toolchain.** Apple clang and the SDK of the selected Xcode (`xcrun`), the
+  pinned bash for the scripts, the pinned build tools, and `cmake`/`python3`
+  from the host. Homebrew isn't used, even when installed.
+- **Platform fixes in the recipes:** libc++ instead of libstdc++ (openh264 and
+  rubberband `.pc` files, FFmpeg's snappy/rubberband probes); an explicit libvpx
+  target; fontconfig's `fonts.conf` shipped in `dist/etc/fonts`. GNU `libtool`
+  isn't installed into `work/tools` (only `libtoolize`), because it would shadow
+  Apple's `libtool`, which zlib uses.
+- Only arm64 is set up. An Intel build would mainly need nasm, which is already
+  wired up for x86.
+
+## GitHub Actions
+
+`.github/workflows/build-macos.yml` builds the macOS version on the
+`macos-26` runner (Apple silicon), with Xcode 26.6 selected explicitly
+(`XCODE_VERSION`). It runs on pushes to `main`, on pull requests, on tags
+`v*` and manually (*Run workflow*).
+
+1. `./build.sh` builds and verifies everything. Nothing is installed with
+   Homebrew; `cmake` and `python3` come from the runner image.
+2. `dist/` is packed as `ffmpeg-<version>-macos-arm64.tar.gz`, with a `.sha256`
+   file, and uploaded as a workflow artifact.
+3. For a tag `v*`, a second job publishes the tarball as a GitHub release
+   (`gh release create`, with generated notes).
+
+If the build fails, `work/logs/` and FFmpeg's `config.log` are uploaded as an
+artifact.
+
+**Caching.** Two caches make later runs fast:
+
+- `work/downloads`, keyed on `config/packages.conf`;
+- `work/bootstrap`, `work/tools`, `work/prefix`, `work/state` and `dist` from
+  the most recent run. This cache is saved even when the build fails, so a rerun
+  resumes. It can't serve stale results: `build.sh` rebuilds every package whose
+  build key changed (and everything depending on it), and `verify.sh` always
+  checks the binaries.
+
+A clean build takes considerably longer on the runner than on a 10-core machine;
+the job timeout is 3 hours. To force a clean build, delete the
+`build-macos26-...` caches (*Actions → Caches*), or change `CACHE_PREFIX`.
+
+**Using the binaries.** They are ad-hoc signed by the linker, not signed with a
+Developer ID or notarised (that needs an Apple Developer account). macOS
+therefore quarantines the downloaded tarball, so remove the quarantine
+attribute once:
+
+```bash
+tar -xzf ffmpeg-<version>-macos-arm64.tar.gz
+xattr -dr com.apple.quarantine ffmpeg-<version>-macos-arm64
+ffmpeg-<version>-macos-arm64/bin/ffmpeg -version
+```
 
 ## Limitations
 
 These limitations come from static linking or from the platform. Each one is
 stated explicitly here rather than worked around silently.
 
-- **glibc and static linking.** glibc supports static executables, but name
+- **glibc and static linking (Linux).** glibc supports static executables, but name
   resolution (`getaddrinfo`, used by FFmpeg's network protocols) and `dlopen`
   still load glibc's NSS modules or shared objects **at run time**. The linker
   warns about this. Network protocols work on systems with a compatible glibc. On
@@ -429,6 +571,15 @@ stated explicitly here rather than worked around silently.
   and cache in `/var/cache/fontconfig`, so `drawtext`/`subtitles` use the fonts of
   the machine the binary runs on. If the target has no fontconfig configuration,
   set `FONTCONFIG_FILE` to a `fonts.conf`, or pass `fontfile=` to `drawtext`.
+  **macOS** has no `/etc/fonts/fonts.conf`. Fontconfig then prints
+  `Fontconfig error: Cannot load default config file` when `drawtext` or
+  `subtitles` first use it, and falls back to the macOS font folders
+  (`/System/Library/Fonts`, `/Library/Fonts`, `~/Library/Fonts`), so text still
+  renders. To avoid the message, use the shipped configuration:
+  `export FONTCONFIG_FILE=<dist>/etc/fonts/fonts.conf`. The first use scans the
+  system fonts and takes a few seconds; the cache goes to `~/.cache/fontconfig`.
+- **macOS: not fully static, not notarised.** See [macOS](#macos) and
+  [GitHub Actions](#github-actions).
 - **x265** is built as a single 8-bit library (x265's default). A multilib
   8/10/12-bit build would need three CMake builds merged into one archive; it
   can be added in `recipes/x265.sh` if higher bit depths are needed.
@@ -444,15 +595,25 @@ stated explicitly here rather than worked around silently.
 with `./build.sh verify` or `scripts/verify.sh [DIST_DIR]`. It exits non-zero if
 any check fails. The checks are:
 
-1. **Linkage.** `file` reports "statically linked"; there's no `INTERP` program
-   header and no `NEEDED` entry (`readelf`); `ldd` finds nothing.
+1. **Linkage.**
+   - Linux: `file` reports "statically linked"; there's no `INTERP` program
+     header and no `NEEDED` entry (`readelf`); `ldd` finds nothing.
+   - macOS: the binaries are arm64 Mach-O executables (`lipo`) for
+     `MACOSX_DEPLOYMENT_TARGET` (`otool -l`, `LC_BUILD_VERSION`); every
+     dependency in `otool -L` is under `/usr/lib` or `/System/Library/Frameworks`,
+     and none is a system copy of a library built in the prefix (such as the
+     SDK's libz or libxml2); the code signature is valid.
 2. **Flags.** Every entry of `FFMPEG_FLAGS` is present in `ffmpeg -buildconf`,
    and the version carries `-tessus`.
 3. **Features.** Each library's encoder, decoder, filter, demuxer or protocol is
    registered. Examples: `libx264`, `libaom-av1`, `libdav1d`, `ass`, `drawtext`,
    `rubberband`, `zscale`, `hap` (snappy), `dash` (libxml2) and `bluray`.
-   `aresample=resampler=soxr` is run to check soxr.
-4. **Provenance.** The link audit described above.
+   `aresample=resampler=soxr` is run to check soxr. On macOS also
+   `h264_videotoolbox`, `hevc_videotoolbox`, `aac_at` and `avfoundation`.
+4. **Provenance.** The link audit described above. No shared libraries in the
+   prefix. On macOS, no reference to `/opt/homebrew`, `/usr/local` or
+   `/opt/local` in FFmpeg's link configuration or in the prefix's `.pc`/CMake
+   files.
 5. **Smoke test.**
    - Encodes H.264+MP3, HEVC, VP9+Opus and AV1, and scales with zimg.
    - Decodes the AV1 file with ffprobe.
@@ -473,11 +634,21 @@ cat dist/BUILDINFO                         # component versions
 (cd dist && sha256sum -c SHA256SUMS)
 ```
 
+On macOS:
+
+```bash
+otool -L dist/bin/ffmpeg                   # /usr/lib/... and /System/Library/Frameworks/... only
+otool -l dist/bin/ffmpeg | grep -A4 LC_BUILD_VERSION   # minos 26.0
+lipo -archs dist/bin/ffmpeg                # arm64
+codesign -dv dist/bin/ffmpeg               # Signature=adhoc
+(cd dist && shasum -a 256 -c SHA256SUMS)
+```
+
 To check a single library in the prefix:
 
 ```bash
 PKG_CONFIG_LIBDIR=work/prefix/lib/pkgconfig work/tools/bin/pkg-config --static --libs libass
-ls work/prefix/lib/*.so* 2>/dev/null       # must print nothing
+ls work/prefix/lib/*.so* work/prefix/lib/*.dylib 2>/dev/null   # must print nothing
 ```
 
 ## Troubleshooting
@@ -489,6 +660,14 @@ ls work/prefix/lib/*.so* 2>/dev/null       # must print nothing
   typically `bzlib` or `lzma` because `libbz2-dev`/`liblzma-dev` are installed.
   Remove those packages, or explicitly disable the feature, for example
   `FFMPEG_USER_FLAGS="--disable-bzlib --disable-lzma" ./build.sh`.
+- **macOS: bash bootstrap fails.** The log is `work/logs/bootstrap-bash.log`.
+  Check that the Command Line Tools are installed (`xcode-select -p`).
+- **macOS: meson fails with a Python error.** `python3` on `PATH` is older than
+  3.10, typically the Command Line Tools' `/usr/bin/python3`. Install a newer
+  Python and put it first on `PATH`; `build.sh` links whichever `python3` it
+  finds into `work/host-bin`.
+- **macOS: "cannot be opened because the developer cannot be verified".** The
+  binary is quarantined; see [GitHub Actions](#github-actions).
 - **Checksum mismatch.** The bad file is moved to `*.bad`. A mismatch on a
   GitHub-generated archive (`/archive/refs/tags/...`) usually means GitHub
   regenerated it. Verify the content before accepting a new checksum.
@@ -503,9 +682,11 @@ ls work/prefix/lib/*.so* 2>/dev/null       # must print nothing
   (`libc.a`), CMake, Git, curl, Python 3 and Perl. All other tools are built
   from source, so any glibc-based distribution should work. On Fedora/RHEL,
   install `glibc-static` and `libstdc++-static`.
+- **Platform-specific logic** is in `lib/platform.sh`, the `case $HOST_OS`
+  blocks of `config/build.conf`, and a few recipes (`grep -l HOST_OS recipes`).
 - **Architecture-specific logic** is limited to the `BUILD_TOOLS` case statement
-  in `config/build.conf` (nasm on x86). The libraries choose their own SIMD
-  backends. Tested on aarch64.
+  in `config/build.conf` (nasm on x86) and the libvpx target on macOS. The
+  libraries choose their own SIMD backends. Tested on aarch64 (Linux).
 - **Cross-compiling** would need a CMake toolchain file, a meson cross file and
   `--host`/`--cross-prefix` in the helpers in `lib/buildsys.sh`. These are all
   central, so the recipes would barely change.
