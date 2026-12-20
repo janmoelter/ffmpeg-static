@@ -470,7 +470,7 @@ and the frameworks, which are part of the OS and linked dynamically.
 | openh264 | meson | `.pc` patched with the C++ runtime |
 | openjpeg | CMake | codec executables off (they would need png/tiff/lcms2) |
 | opus | meson | tests, docs and extra programs off |
-| rubberband | meson | built-in FFT + resampler; JNI/LADSPA/LV2/Vamp/CLI off; `.pc` patched with the C++ runtime and `-lm` |
+| rubberband | meson | built-in FFT + resampler; JNI/LADSPA/LV2/Vamp/CLI off; `.pc` patched with the C++ runtime and `-lm`; missing `<stddef.h>` added to `mathmisc.h` (needed with libc++) |
 | snappy | CMake | tests and benchmarks off (no `.pc`; FFmpeg uses `-lsnappy -lstdc++`, `-lc++` on macOS) |
 | soxr | CMake | OpenMP off (it would add libgomp), libsamplerate bindings off |
 | speex | autotools | library only (`--disable-binaries`) |
