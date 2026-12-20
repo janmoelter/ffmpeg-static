@@ -22,7 +22,10 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 log() { printf '==> %s\n' "$*" >&2; }
 
 # The pinned bash is only used to run the build scripts, not linked into anything,
-# but it should still not see Homebrew or other third-party prefixes.
+# but it should still not see Homebrew or other third-party prefixes. The original
+# PATH is restored for the script: lib/env.sh looks up the allowed host tools
+# (HOST_PATH_TOOLS, e.g. cmake) in it before restricting PATH itself.
+ORIG_PATH=$PATH
 if [ "$(uname -s)" = Darwin ]; then
     PATH=/usr/bin:/bin:/usr/sbin:/sbin
     export PATH
@@ -90,5 +93,6 @@ else
 fi
 
 FFBUILD_BASH=$BASH_BIN
-export FFBUILD_BASH
+PATH=$ORIG_PATH
+export FFBUILD_BASH PATH
 exec "$BASH_BIN" "$script" "$@"
